@@ -260,13 +260,17 @@ def mark(item, width, height):
     student = (item["student_answer"] or "").strip()
     expression = item["expression"] or ""
     reason, overridden = "", False
+    unanswerable = not correct  # The question isn't printed, such as numbers read aloud.
 
     if check(correct, expression) == "different":
         computed = to_text(evaluate(expression), "." in expression)
         reason = f"The app worked out {computed}, but the AI said {correct}."
         correct, overridden = computed, True
 
-    if not student:
+    if unanswerable:
+        verdict = SKIP
+        reason = "The question isn't printed on the page, so this isn't counted. Mark it yourself."
+    elif not student:
         verdict = BLANK
     else:
         same = compare(student, correct)

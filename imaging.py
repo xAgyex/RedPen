@@ -51,7 +51,12 @@ def _find_page(rgb):
     pts = best[1]
     s, d = pts.sum(1), pts[:, 0] - pts[:, 1]
     corners = np.float32([pts[s.argmin()], pts[d.argmax()], pts[s.argmax()], pts[d.argmin()]])
-    return corners if len(np.unique(corners, axis=0)) == 4 else None
+    if len(np.unique(corners, axis=0)) < 4:
+        return None
+    # If the page runs to the photo's edges, its true corners can't be seen, and
+    # flattening from a guess would tilt it. It's already close-up, so leave it.
+    near = [x < w * 0.03 or x > w * 0.97 or y < h * 0.03 or y > h * 0.97 for x, y in corners]
+    return None if sum(near) >= 2 else corners
 
 
 def prepare(data, straighten=True):

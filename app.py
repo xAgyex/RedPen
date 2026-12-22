@@ -5,8 +5,9 @@ import hmac
 import io
 import json
 import re
+import time
 import uuid
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from pathlib import Path
 
 import streamlit as st
@@ -14,7 +15,7 @@ from PIL import Image
 
 import imaging
 from grading import VERDICTS, mark, score
-from reader import LITE, MODELS, ReadError, make_client, read_page
+from reader import MODELS, ReadError, make_client, read_page, test_models
 
 HERE = Path(__file__).parent
 MAX_PAGES = 40
@@ -53,8 +54,12 @@ with st.sidebar:
                        "so strangers can't use it up.")
         api_key = st.text_input("Google Gemini API key", type="password",
                                 help="Free from aistudio.google.com. It's kept only for this visit.").strip()
-    models = MODELS[st.selectbox("Reading model", list(MODELS), help="Auto uses the best free model until its "
-                                 "daily allowance runs out, then a lighter one.")]
+    models = MODELS[st.selectbox("Reading model", list(MODELS),
+                                 help="If one model is busy or used up, the app tries the next.")]
+    if api_key and st.button("Check connection", help="Sends a tiny test to each of Google's models."):
+        with st.spinner("Checking Google's models…"):
+            for name, result in test_models(make_client(api_key)).items():
+                (st.success if result.startswith("working") else st.warning)(f"{name}: {result}")
     ticks = st.toggle("Tick correct answers", True)
     letter = st.toggle("Show letter grade", True)
     straighten = st.toggle("Straighten photos", True, help="Finds the paper and flattens it. Turn off if it crops badly.")
@@ -96,34 +101,42 @@ def covered(jpeg, percent):
 
 # ---------- Grading ----------
 
-def grade_paper(client, models, name, pages, cover):
+def grade_paper(client, models, name, pages, cover, progress):
     """Runs in a worker thread, so it must not touch Streamlit."""
-    paper = {"id": uuid.uuid4().hex, "name": name, "pages": [], "error": "", "light": False, "retry": (pages, cover)}
+    paper = {"id": uuid.uuid4().hex, "name": name, "pages": [], "error": "", "retry": (pages, cover)}
     try:
-        for jpeg in pages:
+        for number, jpeg in enumerate(pages, 1):
             size = Image.open(io.BytesIO(jpeg)).size
-            items, model = read_page(client, models, covered(jpeg, cover), *size)
-            paper["light"] |= model == LITE
+            where = f"page {number} of {len(pages)}, " if len(pages) > 1 else ""
+            items = read_page(client, models, covered(jpeg, cover), *size,
+                              status=lambda text, where=where: progress.update({name: where + text}))
             paper["pages"].append({"jpeg": jpeg, "problems": [mark(p, *size) for p in items]})
         paper["retry"] = None
     except ReadError as e:
         paper["error"], paper["pages"] = str(e), []
-    except Exception:
-        paper["error"], paper["pages"] = "Something went wrong grading this paper. Try again.", []
+    except Exception as e:
+        print(f"Grading failed: {e!r}", flush=True)
+        paper["error"], paper["pages"] = f"Something went wrong grading this paper ({type(e).__name__}).", []
+    progress.pop(name, None)
     return paper
 
 
 def grade_all(jobs):
     client = make_client(api_key)
-    bar = st.progress(0.0, "Reading and grading… A big stack can take several minutes on the free plan.")
-    with ThreadPoolExecutor(3) as pool:
-        futures = [pool.submit(grade_paper, client, models, *job) for job in jobs]
-        done = []
-        for i, f in enumerate(futures):
-            done.append(f.result())
-            bar.progress((i + 1) / len(futures), f"Graded {i + 1} of {len(futures)}")
-    bar.empty()
-    return done
+    start, progress = time.monotonic(), {}
+    with st.status("Reading and grading…", expanded=True) as box:
+        bar, line = st.progress(0.0), st.empty()
+        with ThreadPoolExecutor(3) as pool:
+            futures = [pool.submit(grade_paper, client, models, *job, progress) for job in jobs]
+            waiting = futures
+            while waiting:
+                finished = len(futures) - len(waiting)
+                bar.progress(finished / len(futures), f"{finished} of {len(futures)} graded, "
+                                                      f"{time.monotonic() - start:.0f} seconds so far")
+                line.markdown("\n".join(f"- {plain(n)}: {plain(t)}" for n, t in list(progress.items())) or "Starting…")
+                waiting = wait(waiting, timeout=1).not_done
+        box.update(label="Finished", state="complete")
+    return [f.result() for f in futures]
 
 
 def add_sample():
@@ -134,7 +147,7 @@ def add_sample():
     items = json.loads((HERE / "sample.json").read_text(encoding="utf-8"))["problems"]
     for item in items:
         item["answer_box"] = {k: v * scale for k, v in item["answer_box"].items()}
-    papers.insert(0, {"id": uuid.uuid4().hex, "name": "Sample worksheet", "error": "", "light": False, "retry": None,
+    papers.insert(0, {"id": uuid.uuid4().hex, "name": "Sample worksheet", "error": "", "retry": None,
                       "pages": [{"jpeg": imaging.jpeg(img), "problems": [mark(i, *img.size) for i in items]}]})
     st.session_state.chosen = None
 
@@ -251,8 +264,7 @@ def show(paper):
         b.metric("Percent", f"{percent}%")
         if letter:
             c.metric("Grade", grade)
-        st.caption(f"{len(problems)} problems found. Check that this matches the worksheet."
-                   + (" Read by the lighter model, so look over the marks closely." if paper["light"] else ""))
+        st.caption(f"{len(problems)} problems found. Check that this matches the worksheet.")
         flagged = [p for p in problems if p["reason"]]
         if flagged:
             st.warning("**Please check**\n\n" + "\n".join(
